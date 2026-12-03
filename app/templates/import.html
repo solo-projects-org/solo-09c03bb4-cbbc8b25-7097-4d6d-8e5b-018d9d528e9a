@@ -113,6 +113,13 @@
     <div class="alert alert-error" role="alert"><strong>CSV 格式错误：</strong>{{ format_error }}</div>
     {% endif %}
 
+    {% if write_error %}
+    <div class="alert alert-error" role="alert">
+      <strong>整批写入失败，全部已回滚：</strong>{{ write_error }}
+      <div class="small muted">原报数与复核判定保持不变；可修正后整批重新导入。</div>
+    </div>
+    {% endif %}
+
     {% if import_result %}
       {% if import_result.ok %}
       <div class="import-summary">

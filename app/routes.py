@@ -53,6 +53,8 @@ def import_page():
         pairs=services.list_pairs(db),
         edit=edit,
         import_result=None,
+        format_error=None,
+        write_error=None,
         form_data=None,
         form_errors=None,
         active_nav="import",
@@ -88,13 +90,15 @@ def csv_import():
         source_name = "粘贴文本"
 
     format_error = None
+    write_error = None
     result = None
     try:
-        result = services.import_csv_text(db, text)
+        result = services.import_csv_text(db, text, db_path=_db_path())
     except services.CsvFormatError as exc:
         format_error = str(exc)
+    except Exception as exc:  # pragma: no cover - exercised via test hook
+        write_error = str(exc)
 
-    services.invalidate_analysis(_db_path())
     if result is not None:
         if result["skipped"]:
             flash(
@@ -108,6 +112,12 @@ def csv_import():
                 f"更正 {result['updated']} 条、无变化 {result['unchanged']} 条。",
                 "success",
             )
+    elif write_error:
+        flash(
+            f"CSV「{source_name}」整批写入失败，已全部回滚：原报数与复核判定保持不变。"
+            f"（{write_error}）",
+            "error",
+        )
     else:
         flash(f"CSV 未导入：{format_error}", "error")
 
@@ -117,6 +127,7 @@ def csv_import():
         edit=None,
         import_result=result,
         format_error=format_error,
+        write_error=write_error,
         form_data=None,
         form_errors=None,
         active_nav="import",
@@ -134,7 +145,7 @@ def report_upsert():
         "note": request.form.get("note", ""),
     }
     try:
-        out = services.submit_report(db, data, source="manual")
+        out = services.submit_report(db, data, source="manual", db_path=_db_path())
     except ValidationError as exc:
         # Invalid supplementary report: reject, persist a rejection audit,
         # and keep every original record and judgment untouched.
@@ -146,12 +157,12 @@ def report_upsert():
             edit=None,
             import_result=None,
             format_error=None,
+            write_error=None,
             form_data=data,
             form_errors={"field": exc.field, "message": exc.message},
             active_nav="import",
         ), 400
 
-    services.invalidate_analysis(_db_path())
     action_text = {"insert": "已补报", "update": "已更正",
                    "unchanged": "报数与原记录一致"}[out["action"]]
     rec = out["record"]
@@ -167,8 +178,7 @@ def report_upsert():
 @bp.route("/reports/<int:report_id>/delete", methods=["POST"])
 def report_delete(report_id: int):
     db = get_db()
-    ok = services.delete_report(db, report_id)
-    services.invalidate_analysis(_db_path())
+    ok = services.delete_report(db, report_id, db_path=_db_path())
     if ok:
         flash("该报数已删除，复核结果已按剩余有效记录重算。", "success")
     else:
@@ -178,16 +188,14 @@ def report_delete(report_id: int):
 
 @bp.route("/admin/clear", methods=["POST"])
 def admin_clear():
-    services.clear_all_data(get_db())
-    services.invalidate_analysis(_db_path())
+    services.clear_all_data(get_db(), db_path=_db_path())
     flash("已清空全部产线对与报数；当前页面将显示“无法复核”，可重新导入或载入样例。", "warning")
     return redirect(url_for("main.index"))
 
 
 @bp.route("/admin/reseed", methods=["POST"])
 def admin_reseed():
-    n = services.reseed_sample(get_db())
-    services.invalidate_analysis(_db_path())
+    n = services.reseed_sample(get_db(), db_path=_db_path())
     flash(f"已重置并重新载入样例数据（{n} 条报数）。", "success")
     return redirect(url_for("main.index"))
 
@@ -231,12 +239,12 @@ def api_create_report():
         return jsonify({"ok": False, "errors": [
             {"field": "body", "message": "请求体须为 JSON 对象"}]}), 400
     try:
-        out = services.submit_report(get_db(), data, source="api")
+        out = services.submit_report(get_db(), data, source="api",
+                                     db_path=_db_path())
     except ValidationError as exc:
         services.log_rejection(get_db(), data, exc)
         return jsonify({"ok": False, "errors": [
             {"field": exc.field, "message": exc.message}]}), 400
-    services.invalidate_analysis(_db_path())
     return jsonify({"ok": True, **out}), 201 if out["action"] == "insert" else 200
 
 
@@ -252,30 +260,29 @@ def api_import():
         payload = request.get_json(silent=True) or {}
         text = payload.get("csv_text", "") if isinstance(payload, dict) else ""
     try:
-        result = services.import_csv_text(get_db(), text)
+        result = services.import_csv_text(get_db(), text, db_path=_db_path())
     except services.CsvFormatError as exc:
         return jsonify({"ok": False, "format_error": str(exc)}), 400
-    services.invalidate_analysis(_db_path())
+    except Exception as exc:  # batch failure: everything rolled back
+        return jsonify({"ok": False, "write_error": str(exc),
+                        "rolled_back": True}), 500
     return jsonify(result)
 
 
 @bp.delete("/api/reports/<int:report_id>")
 def api_delete_report(report_id: int):
-    ok = services.delete_report(get_db(), report_id)
-    services.invalidate_analysis(_db_path())
+    ok = services.delete_report(get_db(), report_id, db_path=_db_path())
     return (jsonify({"ok": True, "deleted": report_id}), 200) if ok else \
            (jsonify({"ok": False, "error": "report not found"}), 404)
 
 
 @bp.post("/api/admin/reset")
 def api_admin_reset():
-    services.clear_all_data(get_db())
-    services.invalidate_analysis(_db_path())
+    services.clear_all_data(get_db(), db_path=_db_path())
     return jsonify({"ok": True, "reviewable": False})
 
 
 @bp.post("/api/admin/seed")
 def api_admin_seed():
-    n = services.reseed_sample(get_db())
-    services.invalidate_analysis(_db_path())
+    n = services.reseed_sample(get_db(), db_path=_db_path())
     return jsonify({"ok": True, "rows": n})

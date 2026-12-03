@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
-import json
 import re
 import sqlite3
+import threading
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from .seed import seed_sample_data
-from .stats import ALPHA, exact_upper_tail
+from .stats import ALPHA, TailAccumulator, exact_upper_tail
 from .validation import (
     ValidationError,
     map_header,
@@ -22,38 +22,284 @@ from .validation import (
 )
 
 # ---------------------------------------------------------------------------
-# Analysis cache (keyed by absolute SQLite path; invalidated on every write)
+# Incremental analysis state (keyed by absolute SQLite path)
 # ---------------------------------------------------------------------------
+#
+# The first review builds both exact subset-sum DPs in full.  Afterwards the
+# state below keeps the coefficient arrays for both exchange schemes and
+# applies every committed single-report change by removing the old unit and
+# adding the new one in place.  A change costs O(current sum span) per scheme,
+# not a rebuild, and a batch of edits is simply replayed in order.
+#
+# A report write does not touch the state synchronously: it appends a pending
+# change after its transaction commits.  The next review replays pending
+# changes and checks the resulting slot table against the database, so a
+# rolled-back / failed batch can never leak into the judgment.
 
-_ANALYSIS_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_STATES: dict[str, "_AnalysisState"] = {}
+_STATE_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True)
+class _Change:
+    pair_code: str
+    report_date: str
+    side: str
+    old_broken: Optional[int]
+    new_broken: Optional[int]
+    old_id: Optional[int] = None
+    new_id: Optional[int] = None
+
+
+@dataclass
+class _AnalysisState:
+    rows: dict[tuple[str, str], dict[str, Optional[tuple[int, int]]]]
+    pair_totals: dict[str, dict[str, int]]
+    day_acc: TailAccumulator
+    pair_acc: TailAccumulator
+    report_rows: int
+    pending: list[_Change] = field(default_factory=list)
+    p_results: Optional[tuple[Any, Any]] = None
+
+    # -- construction -----------------------------------------------------
+    @classmethod
+    def from_rows(
+        cls,
+        rows: dict[tuple[str, str], dict[str, Optional[tuple[int, int]]]],
+    ) -> "_AnalysisState":
+        pair_totals: dict[str, dict[str, int]] = {}
+        day_deltas: list[int] = []
+        for (pair_code, _day), slot in rows.items():
+            test = slot["test"]
+            control = slot["control"]
+            if test is None or control is None:
+                continue
+            delta = control[1] - test[1]
+            day_deltas.append(delta)
+            pt = pair_totals.setdefault(pair_code, {
+                "complete_days": 0, "control_total": 0, "test_total": 0})
+            pt["complete_days"] += 1
+            pt["control_total"] += control[1]
+            pt["test_total"] += test[1]
+        pair_deltas = [pt["control_total"] - pt["test_total"]
+                       for pt in pair_totals.values()]
+        return cls(
+            rows=rows,
+            pair_totals=pair_totals,
+            day_acc=TailAccumulator.from_values(day_deltas),
+            pair_acc=TailAccumulator.from_values(pair_deltas),
+            report_rows=sum(
+                1 for slot in rows.values()
+                for entry in slot.values() if entry is not None),
+        )
+
+    # -- incremental application -----------------------------------------
+    def _pair_diff(self, pair_code: str) -> Optional[int]:
+        pt = self.pair_totals.get(pair_code)
+        if pt is None or pt["complete_days"] == 0:
+            return None
+        return int(pt["control_total"]) - int(pt["test_total"])
+
+    def apply(self, change: _Change) -> None:
+        """Apply one committed insert / correction / delete to the state."""
+        key = (change.pair_code, change.report_date)
+        slot = self.rows.get(key)
+        if slot is None:
+            slot = {"test": None, "control": None}
+            self.rows[key] = slot
+
+        side = change.side
+        old_entry = slot[side]
+
+        # Replaying a change that is already reflected (e.g. a stale queue
+        # entry after a concurrent rebuild) must be a no-op.
+        if change.new_broken is None:
+            if old_entry is None:
+                return
+        else:
+            # A correction that lands on the same value/id is a no-op.
+            if (old_entry is not None and old_entry[1] == int(change.new_broken)
+                    and change.new_id is not None and old_entry[0] == int(change.new_id)):
+                return
+
+        old_complete = slot["test"] is not None and slot["control"] is not None
+
+        # Exact old / new paired-day contribution, before mutating the slot.
+        old_delta = None
+        if old_complete:
+            assert slot["test"] is not None and slot["control"] is not None
+            old_delta = slot["control"][1] - slot["test"][1]
+
+        if change.new_broken is None:
+            assert old_entry is not None
+            slot[side] = None
+            self.report_rows -= 1
+        else:
+            slot[side] = (int(change.new_id or 0), int(change.new_broken))
+            if old_entry is None:
+                self.report_rows += 1
+
+        new_complete = slot["test"] is not None and slot["control"] is not None
+        new_delta = None
+        if new_complete:
+            assert slot["test"] is not None and slot["control"] is not None
+            new_delta = slot["control"][1] - slot["test"][1]
+
+        # Paired-day exchange scheme: the slot enters / leaves / changes.
+        if old_complete and new_complete:
+            self.day_acc.replace(old_delta, new_delta)
+        elif old_complete:
+            self.day_acc.remove(old_delta)
+        elif new_complete:
+            self.day_acc.add(new_delta)
+
+        # Whole-pair exchange scheme: pair total enters / leaves / changes.
+        pair_code = change.pair_code
+        old_pair_diff = self._pair_diff(pair_code)
+        pt = self.pair_totals.get(pair_code)
+        if old_complete and new_complete:
+            # Both sides stay present: only the edited side's value moves.
+            assert pt is not None
+            assert old_entry is not None and slot[side] is not None
+            delta_side = slot[side][1] - old_entry[1]
+            if side == "control":
+                pt["control_total"] += delta_side
+            else:
+                pt["test_total"] += delta_side
+        elif old_complete:
+            # The edited side left the complete batch: drop both sides.
+            assert pt is not None
+            for s in ("test", "control"):
+                entry = old_entry if s == side else slot[s]
+                if entry is not None:
+                    if s == "control":
+                        pt["control_total"] -= entry[1]
+                    else:
+                        pt["test_total"] -= entry[1]
+            pt["complete_days"] -= 1
+        elif new_complete:
+            # The edited side completed the day: take in both sides.
+            pt = self.pair_totals.setdefault(pair_code, {
+                "complete_days": 0, "control_total": 0, "test_total": 0})
+            for s in ("test", "control"):
+                entry = slot[s]
+                assert entry is not None
+                if s == "control":
+                    pt["control_total"] += entry[1]
+                else:
+                    pt["test_total"] += entry[1]
+            pt["complete_days"] += 1
+        new_pair_diff = self._pair_diff(pair_code)
+
+        if old_pair_diff is not None and new_pair_diff is not None:
+            self.pair_acc.replace(old_pair_diff, new_pair_diff)
+        elif old_pair_diff is not None:
+            self.pair_acc.remove(old_pair_diff)
+        elif new_pair_diff is not None:
+            self.pair_acc.add(new_pair_diff)
+
+        if pt is not None and pt["complete_days"] == 0:
+            self.pair_totals.pop(pair_code, None)
+        if slot["test"] is None and slot["control"] is None:
+            self.rows.pop(key, None)
+
+        self.p_results = None
+
+    def analysis_p_results(self) -> tuple[Any, Any]:
+        if self.p_results is None:
+            self.p_results = (self.day_acc.result(), self.pair_acc.result())
+        return self.p_results
 
 
 def invalidate_analysis(db_path: Optional[str] = None) -> None:
-    if db_path is None:
-        _ANALYSIS_CACHE.clear()
-    else:
-        _ANALYSIS_CACHE.pop(db_path, None)
+    """Drop cached/incremental analysis state (after clear / reseed / schema
+    replacing writes).  Ordinary report writes do not call this: they append
+    an incremental change instead."""
+    with _STATE_LOCK:
+        if db_path is None:
+            _STATES.clear()
+        else:
+            _STATES.pop(db_path, None)
 
 
-def _signature(conn: sqlite3.Connection) -> str:
-    rows = conn.execute(
-        "SELECT pair_code, report_date, side, broken FROM report "
-        "ORDER BY pair_code, report_date, side"
-    ).fetchall()
-    payload = json.dumps([tuple(r) for r in rows], ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def _note_change(db_path: Optional[str], change: _Change) -> None:
+    """Queue one committed report change for incremental replay."""
+    if not db_path:
+        return
+    with _STATE_LOCK:
+        state = _STATES.get(db_path)
+        if state is not None:
+            state.pending.append(change)
+
+
+def _rows_from_db(conn: sqlite3.Connection) -> dict[tuple[str, str], dict[str, Optional[tuple[int, int]]]]:
+    rows: dict[tuple[str, str], dict[str, Optional[tuple[int, int]]]] = {}
+    for r in conn.execute(
+            "SELECT id, pair_code, report_date, side, broken FROM report"):
+        slot = rows.setdefault((r["pair_code"], r["report_date"]),
+                               {"test": None, "control": None})
+        slot[r["side"]] = (int(r["id"]), int(r["broken"]))
+    return rows
+
+
+def _state_for(conn: sqlite3.Connection, db_path: str) -> _AnalysisState:
+    state = _STATES.get(db_path)
+    if state is None:
+        state = _AnalysisState.from_rows(_rows_from_db(conn))
+        _STATES[db_path] = state
+        return state
+    if state.pending:
+        try:
+            for change in state.pending:
+                state.apply(change)
+            state.pending.clear()
+        except Exception:
+            # A queued change did not match this state (e.g. a concurrent
+            # rebuild).  Discard the queue and rebuild from committed rows
+            # rather than trust a half-applied replay.
+            state.pending.clear()
+            state = _AnalysisState.from_rows(_rows_from_db(conn))
+            _STATES[db_path] = state
+            return state
+    if state.rows != _rows_from_db(conn):
+        # External writes (or a failed batch that slipped past rollback):
+        # fall back to a full rebuild so the judgment always follows the
+        # committed reports.
+        state = _AnalysisState.from_rows(_rows_from_db(conn))
+        _STATES[db_path] = state
+    return state
+
+
+def analysis_state_stats(db_path: str) -> Optional[dict[str, Any]]:
+    """Observability for the incremental exact DPs (used by self-tests)."""
+    with _STATE_LOCK:
+        state = _STATES.get(db_path)
+        if state is None:
+            return None
+        return {
+            "pending": len(state.pending),
+            "report_rows": state.report_rows,
+            "daily_span": state.day_acc.span,
+            "daily_last_ops": state.day_acc.last_ops,
+            "daily_total_ops": state.day_acc.total_ops,
+            "pair_span": state.pair_acc.span,
+            "pair_last_ops": state.pair_acc.last_ops,
+            "pair_total_ops": state.pair_acc.total_ops,
+            "complete_days": state.day_acc.result().n_units,
+        }
 
 
 def get_analysis(conn: sqlite3.Connection, db_path: Optional[str] = None) -> dict[str, Any]:
-    """Return the analysis dict, memoized on the full report snapshot."""
-    key = db_path or f"conn:{id(conn)}"
-    sig = _signature(conn)
-    cached = _ANALYSIS_CACHE.get(key)
-    if cached is not None and cached[0] == sig:
-        return cached[1]
-    result = compute_analysis(conn)
-    _ANALYSIS_CACHE[key] = (sig, result)
-    return result
+    """Return the analysis dict.
+
+    With a DB path, the exact DPs are kept between requests and updated
+    incrementally; without one, a plain full computation is returned.
+    """
+    if not db_path:
+        return compute_analysis(conn)
+    with _STATE_LOCK:
+        state = _state_for(conn, db_path)
+        return _analysis_from_state(state, conn)
 
 
 def natural_key(code: str) -> list[Any]:
@@ -80,29 +326,31 @@ def _serialize_result(res, method: str, label: str) -> dict[str, Any]:
     }
 
 
-def compute_analysis(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Build the review result from the same valid paired-day batch for both
-    exchange algorithms."""
-    rows = conn.execute(
-        "SELECT id, pair_code, report_date, side, broken, source FROM report"
-    ).fetchall()
+def _pair_meta(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    return {
+        r["code"]: r
+        for r in conn.execute("SELECT code, line_a, line_b FROM pair").fetchall()
+    }
 
-    # slot[(pair, date)] = {"test": Row|None, "control": Row|None}
-    slots: dict[tuple[str, str], dict[str, Optional[sqlite3.Row]]] = {}
-    for r in rows:
-        slot = slots.setdefault((r["pair_code"], r["report_date"]),
-                                {"test": None, "control": None})
-        slot[r["side"]] = r
 
-    all_keys = sorted(slots, key=lambda k: (natural_key(k[0]), k[1]))
+def _assemble(
+    *,
+    rows: dict[tuple[str, str], dict[str, Optional[tuple[int, int]]]],
+    pair_totals: dict[str, dict[str, int]],
+    p_results: Optional[tuple[Any, Any]],
+    report_rows: int,
+    pair_meta: dict[str, sqlite3.Row],
+) -> dict[str, Any]:
+    """Render the public analysis dict (same shape for full and incremental)."""
+    all_keys = sorted(rows, key=lambda k: (natural_key(k[0]), k[1]))
     complete_keys = [
         k for k in all_keys
-        if slots[k]["test"] is not None and slots[k]["control"] is not None
+        if rows[k]["test"] is not None and rows[k]["control"] is not None
     ]
 
     incomplete: list[dict[str, Any]] = []
     for key in all_keys:
-        slot = slots[key]
+        slot = rows[key]
         if slot["test"] is None or slot["control"] is None:
             if slot["test"] is None:
                 missing, present_side = "test", "control"
@@ -114,14 +362,14 @@ def compute_analysis(conn: sqlite3.Connection) -> dict[str, Any]:
                 "report_date": key[1],
                 "missing_side": missing,
                 "present_side": present_side,
-                "present_broken": present["broken"] if present else None,
-                "present_id": present["id"] if present else None,
+                "present_broken": present[1] if present else None,
+                "present_id": present[0] if present else None,
             })
 
     base: dict[str, Any] = {
         "alpha": ALPHA,
-        "report_rows": len(rows),
-        "slot_count": len(slots),
+        "report_rows": report_rows,
+        "slot_count": len(rows),
         "incomplete_count": len(incomplete),
         "incomplete": incomplete,
         "complete_keys": [[pc, day] for pc, day in complete_keys],
@@ -146,20 +394,15 @@ def compute_analysis(conn: sqlite3.Connection) -> dict[str, Any]:
             "pairs": [],
         }
 
-    day_deltas: list[int] = []
-    pair_map: dict[str, dict[str, Any]] = {}
     control_total = 0
     test_total = 0
-
+    pair_map: dict[str, dict[str, Any]] = {}
     for pair_code, day in complete_keys:
-        slot = slots[(pair_code, day)]
-        c_row = slot["control"]
-        t_row = slot["test"]
-        assert c_row is not None and t_row is not None
-        c = int(c_row["broken"])
-        t = int(t_row["broken"])
-        delta = c - t
-        day_deltas.append(delta)
+        slot = rows[(pair_code, day)]
+        c_entry = slot["control"]
+        t_entry = slot["test"]
+        assert c_entry is not None and t_entry is not None
+        c, t = c_entry[1], t_entry[1]
         control_total += c
         test_total += t
         pm = pair_map.setdefault(pair_code, {
@@ -172,20 +415,22 @@ def compute_analysis(conn: sqlite3.Connection) -> dict[str, Any]:
         pm["complete_days"] += 1
         pm["control_total"] += c
         pm["test_total"] += t
-        pm["diff"] += delta
+        pm["diff"] += c - t
 
     pair_codes = sorted(pair_map, key=natural_key)
-    pair_deltas = [int(pair_map[code]["diff"]) for code in pair_codes]
 
-    daily_res = exact_upper_tail(day_deltas)
-    pair_res = exact_upper_tail(pair_deltas)
+    if p_results is None:
+        daily_res = exact_upper_tail([
+            rows[(pc, day)]["control"][1] - rows[(pc, day)]["test"][1]
+            for pc, day in complete_keys])
+        pair_res = exact_upper_tail(
+            pair_totals[code]["control_total"] - pair_totals[code]["test_total"]
+            for code in pair_codes)
+    else:
+        daily_res, pair_res = p_results
     observed = daily_res.observed
     assert observed == pair_res.observed, "both schemes must share the same D"
 
-    pair_meta = {
-        r["code"]: r
-        for r in conn.execute("SELECT code, line_a, line_b FROM pair").fetchall()
-    }
     pair_rows: list[dict[str, Any]] = []
     for code in pair_codes:
         pm = pair_map[code]
@@ -223,6 +468,24 @@ def compute_analysis(conn: sqlite3.Connection) -> dict[str, Any]:
             daily_res, "within_pair_day", "对内每天独立交换"),
         "pairs": pair_rows,
     }
+
+
+def _analysis_from_state(state: _AnalysisState,
+                         conn: sqlite3.Connection) -> dict[str, Any]:
+    return _assemble(
+        rows=state.rows,
+        pair_totals=state.pair_totals,
+        p_results=state.analysis_p_results(),
+        report_rows=state.report_rows,
+        pair_meta=_pair_meta(conn),
+    )
+
+
+def compute_analysis(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Full, stateless review computation (also the independent reference for
+    the incremental state)."""
+    state = _AnalysisState.from_rows(_rows_from_db(conn))
+    return _analysis_from_state(state, conn)
 
 
 # ---------------------------------------------------------------------------
@@ -316,15 +579,26 @@ def upsert_report_row(
 
 
 def submit_report(conn: sqlite3.Connection, data: dict[str, Any],
-                 source: str = "manual") -> dict[str, Any]:
+                 source: str = "manual",
+                 db_path: Optional[str] = None) -> dict[str, Any]:
     """Validate and persist one supplementary/correction report.
 
     Invalid payloads raise ``ValidationError`` and write nothing (the caller
-    records a rejection audit row).
+    records a rejection audit row).  On success the committed change is queued
+    for incremental DP replay, so the next review costs O(sum span) per
+    scheme instead of a rebuild.
     """
     rec = validate_report_payload(data)
     rid, action, old = upsert_report_row(conn, source=source, **rec)
     conn.commit()
+    if action == "insert":
+        _note_change(db_path, _Change(
+            rec["pair_code"], rec["report_date"], rec["side"],
+            None, rec["broken"], None, rid))
+    elif action == "update":
+        _note_change(db_path, _Change(
+            rec["pair_code"], rec["report_date"], rec["side"],
+            old, rec["broken"], rid, rid))
     return {"id": rid, "action": action, "old_broken": old, "record": rec}
 
 
@@ -415,21 +689,42 @@ def parse_csv_text(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]
 
 
 def import_csv_text(conn: sqlite3.Connection, text: str,
-                    source: str = "csv") -> dict[str, Any]:
-    """Import CSV text. Valid rows are upserted; invalid rows are skipped and
-    reported. Invalid rows never block the valid batch."""
+                    source: str = "csv",
+                    db_path: Optional[str] = None,
+                    _fail_after: Optional[int] = None) -> dict[str, Any]:
+    """Import CSV text as one atomic batch.
+
+    Valid rows are upserted; invalid rows are skipped and reported.  The
+    whole batch is committed together: the review judgment follows the
+    committed report set, so a mid-batch failure rolls every row back and
+    leaves the previous counts and p-values untouched.  Pending incremental
+    changes are queued only after the commit succeeds.
+
+    ``_fail_after`` is a test hook: after that many upserts have been applied
+    to the transaction, raise a simulated write failure so the rollback path
+    can be exercised end-to-end.
+    """
     records, errors = parse_csv_text(text)
     inserted = updated = unchanged = 0
     pairs_seen: set[str] = set()
+    changes: list[_Change] = []
     try:
-        for rec in records:
+        for index, rec in enumerate(records, start=1):
+            if _fail_after is not None and index > _fail_after:
+                raise sqlite3.OperationalError(
+                    f"simulated CSV batch write failure after row {_fail_after}")
             pairs_seen.add(rec["pair_code"])
-            _rid, action, _old = upsert_report_row(
-                conn, source=source, **rec)
+            rid, action, old = upsert_report_row(conn, source=source, **rec)
             if action == "insert":
                 inserted += 1
+                changes.append(_Change(
+                    rec["pair_code"], rec["report_date"], rec["side"],
+                    None, rec["broken"], None, rid))
             elif action == "update":
                 updated += 1
+                changes.append(_Change(
+                    rec["pair_code"], rec["report_date"], rec["side"],
+                    old, rec["broken"], rid, rid))
             else:
                 unchanged += 1
         _audit(
@@ -441,6 +736,9 @@ def import_csv_text(conn: sqlite3.Connection, text: str,
     except Exception:
         conn.rollback()
         raise
+
+    for change in changes:
+        _note_change(db_path, change)
 
     return {
         "ok": True,
@@ -454,15 +752,19 @@ def import_csv_text(conn: sqlite3.Connection, text: str,
     }
 
 
-def import_csv_bytes(conn: sqlite3.Connection, data: bytes) -> dict[str, Any]:
-    return import_csv_text(conn, _decode_csv_bytes(data))
+def import_csv_bytes(conn: sqlite3.Connection, data: bytes,
+                     db_path: Optional[str] = None,
+                     _fail_after: Optional[int] = None) -> dict[str, Any]:
+    return import_csv_text(conn, _decode_csv_bytes(data), db_path=db_path,
+                           _fail_after=_fail_after)
 
 
 # ---------------------------------------------------------------------------
 # Delete / reset / reseed
 # ---------------------------------------------------------------------------
 
-def delete_report(conn: sqlite3.Connection, report_id: int) -> bool:
+def delete_report(conn: sqlite3.Connection, report_id: int,
+                  db_path: Optional[str] = None) -> bool:
     row = conn.execute("SELECT * FROM report WHERE id=?", (report_id,)).fetchone()
     if row is None:
         return False
@@ -471,10 +773,14 @@ def delete_report(conn: sqlite3.Connection, report_id: int) -> bool:
            side=row["side"], old_broken=row["broken"],
            message=f"删除报数 id={report_id}（{row['pair_code']} {row['report_date']} {row['side']}={row['broken']}）")
     conn.commit()
+    _note_change(db_path, _Change(
+        row["pair_code"], row["report_date"], row["side"],
+        int(row["broken"]), None, int(row["id"]), None))
     return True
 
 
-def clear_all_data(conn: sqlite3.Connection) -> None:
+def clear_all_data(conn: sqlite3.Connection,
+                   db_path: Optional[str] = None) -> None:
     conn.execute("DELETE FROM report")
     conn.execute("DELETE FROM pair")
     conn.execute("DELETE FROM audit_log")
@@ -483,11 +789,15 @@ def clear_all_data(conn: sqlite3.Connection) -> None:
         "INSERT INTO audit_log(action, message) VALUES('clear', '清空全部报数与产线对数据')"
     )
     conn.commit()
+    invalidate_analysis(db_path)
 
 
-def reseed_sample(conn: sqlite3.Connection) -> int:
-    clear_all_data(conn)
-    return seed_sample_data(conn)
+def reseed_sample(conn: sqlite3.Connection,
+                  db_path: Optional[str] = None) -> int:
+    clear_all_data(conn, db_path)
+    n = seed_sample_data(conn)
+    invalidate_analysis(db_path)
+    return n
 
 
 def list_reports(conn: sqlite3.Connection, pair_code: Optional[str] = None,

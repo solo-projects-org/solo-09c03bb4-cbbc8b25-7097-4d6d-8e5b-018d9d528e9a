@@ -134,6 +134,28 @@ def test_web_flows() -> None:
           r.status_code == 200 and res["valid_rows"] == 2 and res["skipped"] == 2,
           f"errors={[e['row'] for e in res['errors']]}")
 
+    # Whole-batch failure: no row from the batch may survive, and the
+    # judgment must stay exactly on the pre-failure counts.
+    from app.db import connect as db_connect
+    from app import services as svc
+    before_fail = client.get("/api/analysis").get_json()
+    fail_text = ("产线对,日期,试验或对照侧,破袋件数\n"
+                 "T1,2026-06-02,对照,99\n"
+                 "Z1,2026-06-04,试验,3\nZ1,2026-06-04,对照,5\n")
+    fail_conn = db_connect(app.config["DB_PATH"])
+    try:
+        try:
+            svc.import_csv_text(fail_conn, fail_text, db_path=app.config["DB_PATH"],
+                                _fail_after=2)
+        except Exception:
+            pass
+        after_fail = client.get("/api/analysis").get_json()
+        rows = client.get("/api/reports?pair=Z1").get_json()["reports"]
+        check("failed CSV batch rolls back rows & judgment",
+              after_fail == before_fail and rows == [])
+    finally:
+        fail_conn.close()
+
     # Reset -> cannot review; reseed -> flag back.
     client.post("/api/admin/reset")
     a4 = client.get("/api/analysis").get_json()
@@ -203,7 +225,7 @@ def test_scale_40x30() -> None:
 
         check("scale analysis reviewable 40x30",
               a["reviewable"] and a["complete_days"] == 1200 and a["pair_count"] == 40)
-        check("scale runtime acceptable (<20s)", elapsed < 20, f"{elapsed:.2f}s")
+        check("scale cold full build acceptable (<20s)", elapsed < 20, f"{elapsed:.2f}s")
 
         # Independent DP cross-check for the daily scheme.
         ref_tail, ref_total = independent_copy_dp(daily)
@@ -220,6 +242,76 @@ def test_scale_40x30() -> None:
               f"p={pair['p_decimal']}")
         check("scale statistics consistent",
               a["observed_diff"] == sum(daily) == pair["observed"] == day["observed"])
+
+        # ---- single correction: incremental vs full rebuild ---------------
+        services.get_analysis(conn, str(db))   # build the incremental state
+        state0 = services.analysis_state_stats(str(db))
+        target = conn.execute(
+            "SELECT id, pair_code, report_date, side, broken FROM report "
+            "WHERE pair_code='P20' AND report_date='2026-01-15' AND side='control'"
+        ).fetchone()
+        old = int(target["broken"])
+        new = (old + 37) % 101 if (old + 37) % 101 != old else (old + 38) % 101
+        t0 = time.time()
+        services.submit_report(conn, {
+            "pair_code": "P20", "report_date": "2026-01-15",
+            "side": "control", "broken": new}, db_path=str(db))
+        submit_s = time.time() - t0
+        t0 = time.time()
+        inc = services.get_analysis(conn, str(db))
+        review_s = time.time() - t0
+        t0 = time.time()
+        full = services.compute_analysis(conn)
+        full_s = time.time() - t0
+        state1 = services.analysis_state_stats(str(db))
+        check("scale single correction matches full rebuild",
+              inc["pair_swap"]["tail_count"] == full["pair_swap"]["tail_count"] and
+              inc["daily_swap"]["tail_count"] == full["daily_swap"]["tail_count"] and
+              inc["observed_diff"] == full["observed_diff"] == a["observed_diff"] + (new - old),
+              f"D {a['observed_diff']} -> {inc['observed_diff']}")
+        check("scale single correction review much faster than rebuild",
+              review_s < full_s / 5,
+              f"incremental {review_s * 1000:.0f} ms vs full {full_s * 1000:.0f} ms")
+        check("scale per-edit DP operations bounded by span",
+              state1["daily_last_ops"] <= 2 * state0["daily_span"] + 4 and
+              state1["pair_last_ops"] <= 2 * state0["pair_span"] + 4,
+              f"daily ops {state1['daily_last_ops']} (span {state1['daily_span']}), "
+              f"pair ops {state1['pair_last_ops']} (span {state1['pair_span']})")
+
+        # ---- several corrections queued before one review -------------------
+        for i, broken in enumerate((11, 22, 33)):
+            row = conn.execute(
+                "SELECT pair_code, report_date, side, broken FROM report "
+                "WHERE pair_code=? AND report_date='2026-01-05' AND side='test'",
+                (f"P{i + 3:02d}",)).fetchone()
+            services.submit_report(conn, {
+                "pair_code": row["pair_code"], "report_date": row["report_date"],
+                "side": "test", "broken": broken}, db_path=str(db))
+        pending_state = services.analysis_state_stats(str(db))
+        multi = services.get_analysis(conn, str(db))
+        full_multi = services.compute_analysis(conn)
+        check("scale 3 queued edits replayed before review match full",
+              multi == full_multi and pending_state["pending"] == 3,
+              f"pending at read={pending_state['pending']}")
+
+        # ---- failed CSV batch leaves counts & judgment intact --------------
+        before_fail = services.get_analysis(conn, str(db))
+        csv_bad = ("产线对,日期,试验或对照侧,破袋件数\n"
+                   "P01,2026-01-02,对照,99\n"
+                   "ZZ,2026-03-01,试验,4\n"
+                   "ZZ,2026-03-01,对照,9\n")
+        try:
+            services.import_csv_text(conn, csv_bad, db_path=str(db), _fail_after=2)
+        except Exception:
+            pass
+        else:
+            check("scale CSV batch failure raised", False)
+        after_fail = services.get_analysis(conn, str(db))
+        check("scale failed CSV batch keeps original counts and judgment",
+              after_fail == before_fail and
+              conn.execute("SELECT COUNT(*) c FROM report WHERE pair_code='ZZ'")
+              .fetchone()["c"] == 0 and
+              services.analysis_state_stats(str(db))["pending"] == 0)
     finally:
         conn.close()
 

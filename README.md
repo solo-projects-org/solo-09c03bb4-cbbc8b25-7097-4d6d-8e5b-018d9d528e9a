@@ -15,7 +15,17 @@
 - 报数必须是 **0–100 的整数**；无效补报/更正被退回（HTTP 表单返回 400 与错误说明、API 返回 400），
   **不写库、不改原记录、不改判定**，并写 `audit_log` 退回记录；
 - 40 对 × 30 天规模下无需穷举交换组合：精确计数由**整数子集和动态规划**完成
-  （O(n·R)，R 为差值求和范围，最大约 120 000；计数为任意精度整数，p 为精确分数）。
+  （O(n·R)，R 为差值求和范围，最大约 120 000；计数为任意精度整数，p 为精确分数）；
+- **单条补报 / 更正 / 删除不重建 DP**：两套 DP 的系数数组常驻，改一笔只把旧单位的贡献
+  从系数数组里逆推移除、再把新贡献加入，每套置换的计数运算次数约为**变更前后取值跨度
+  的线性量级**（40×30 实测单条更正约 1.2×10⁵ 次数组运算，整段复核 ≈ 40 ms；冷启动全量
+  构建 ≈ 7 s）；
+- **批量补改**：连续多笔提交只入队，下一次复核按顺序增量回放，仍与全量重建逐位一致；
+- **CSV 整批原子提交**：只有整批提交成功后的报数参与复核；任一写入失败则整批回滚，
+  保留原报数与判定（`/api/import` 返回 500 + `rolled_back`，页面显示整批失败提示）；
+- 一对产线不再有任何完整配对日时，该对作为整对交换单位退出；补齐/删除一侧会让
+  配对日在两套置换中进出统计。零差单位仍计入分母（`units` / `total_count`），
+  等值尾部照计；
 
 ## 快速开始（Docker Compose，带样例）
 
@@ -89,7 +99,7 @@ P01,2026-11-01,对照,8
 | `GET /api/analysis` | 两种精确 p 值、标记、KPI、各对贡献、未纳入单侧槽位 |
 | `GET /api/pairs` / `GET /api/reports?pair=&date=&limit=` | 产线对 / 报数列表 |
 | `POST /api/reports` | 单条补报/更正，JSON：`{pair_code, report_date, side, broken, note?}`；无效返回 400 |
-| `POST /api/import` | JSON `{"csv_text": "..."}` 或 `multipart` 上传 `csv_file` |
+| `POST /api/import` | JSON `{"csv_text": "..."}` 或 `multipart` 上传 `csv_file`；整批原子提交，失败返回 500 `rolled_back` |
 | `DELETE /api/reports/<id>` | 删除报数（随后重算） |
 | `POST /api/admin/reset` / `POST /api/admin/seed` | 清空 / 重栽样例 |
 
@@ -105,21 +115,33 @@ P01,2026-11-01,对照,8
 `p = (#{Q : Σ_Q d ≤ 0}) / 2^n`。小规模用 `itertools` 全符号枚举做了对照测试
 （`tests/test_stats.py`，120 组随机例 + 已知边界例）。
 
+增量部分（`app/stats.py` 的 `TailAccumulator` / `_IncrementalTail`）：
+
+- 系数数组 `ways` 覆盖当前可达和区间 `[lo, hi]`，宽度就是取值分布的跨度；
+- 加入一个单位：按方向做一次 0/1 递推（可能先把数组扩一圈）；
+- 移除一个单位：对 `A = B·(1+x^d)` 做反向递推 `B[s] = A[s] − B[s−d]`，方向与正向相反，
+  只读已恢复的格子；随后把系数数组裁回新跨度（边界按构造为 0）；
+- 更正 = 移除旧贡献 + 加入新贡献；零差单位只在 `zero_count` 里进出，不碰系数数组；
+- 一次改动的数组运算次数 = 两次遍历的跨度，与单位数无关。`services.analysis_state_stats`
+  暴露 `daily_last_ops` / `pair_last_ops` / `*_span` / `*_total_ops` 供自测核对；
+- 写入先提交事务，再把变更入队；复核时若增量状态与已落库报数不一致（整批回滚、
+  清库重栽或外部写入），直接丢弃增量状态并全量重建，判定始终跟随已提交报数。
+
 ## 目录结构
 
 ```
 app/
-  stats.py        精确单侧 p 值（子集和 DP）
+  stats.py        精确单侧 p 值（子集和 DP + 可增量维护的系数数组）
   validation.py   日期/侧别/整数报数解析与校验、CSV 表头别名
   db.py           SQLite 连接与 schema
   seed.py         确定性样例（10 对 × 30 天 + 单侧边距行）
-  services.py     有效记录组装、分析、CSV 导入、补报/更正/删除/重置、缓存
+  services.py     有效记录组装、分析、增量状态、CSV 整批导入、补报/更正/删除/重置
   routes.py       页面路由与 JSON API
   factory.py      Flask 工厂
   templates/      base / index（复核页）/ import（导入补报页）
   static/style.css
-tests/            pytest 套件（150 例）
-scripts/selftest.py  独立自测（含 40×30 规模与交叉校验）
+tests/            pytest 套件（260 例）
+scripts/selftest.py  独立自测（含 40×30 规模、交叉校验、增量与整批失败）
 samples/demo_import.csv
 Dockerfile  docker-compose.yml  entrypoint.sh  requirements.txt  wsgi.py
 ```
@@ -134,15 +156,21 @@ Dockerfile  docker-compose.yml  entrypoint.sh  requirements.txt  wsgi.py
 - SQLite 表 `pair / report / audit_log / meta`，唯一约束与 0–100 CHECK，请求级连接。
 - 两套精确单侧置换 p 值（整对 / 对内逐日），尾部含等号，精确分数输出；标记规则
   `p_day ≤ 0.05 < p_pair`；无完整配对日显示无法复核。
-- 补报/更正/导入/删除后按同一有效记录集重算（带快照签名缓存，写后失效）；
+- 补报/更正/导入/删除后按同一有效记录集重算；**两套精确 DP 常驻并按单条变更增量维护**
+  （移除旧贡献 + 加入新贡献，每套一次遍历当前求和跨度），连续多笔提交在下一次复核时按序回放；
   无效提交不落库、判定不变并留审计。
+- CSV 导入按**整批原子提交**：只用整批提交成功后的报数复核；任一写入失败整批回滚，
+  原报数与判定保持不变。
 - 40×30 规模的 DP 方案（不枚举组合），Docker Compose 一键带样例启动与健康检查。
 
 ### 已验证（本环境实际执行）
 
-- `python -m pytest tests/ -q` → **150 passed**（统计暴力对照、API/页面/校验/流程）。
-- `python scripts/selftest.py` → **21/21 PASS**；其中 40 对×30 天（1200 日单元）
-  分析耗时 **约 5.9 s**，逐日与整对 DP 均与独立的拷贝数组 DP 计数完全一致。
+- `python -m pytest tests/ -q` → **260 passed**（统计暴力对照、增量 DP 与全量重建逐位一致、
+  API/页面/校验/流程、CSV 整批失败回滚）。
+- `python scripts/selftest.py` → **27/27 PASS**；其中 40 对×30 天（1200 日单元）：
+  冷启动全量构建 **约 7 s**，单条更正后的复核 **约 40 ms**（增量 1.2×10⁵ 次数组运算 vs
+  全量 6.8 s），结果与全量重建逐位一致；连续 3 笔入队后一次复核同样一致；
+  整批 CSV 失败后报数与判定完全不变。
 - 用与 `requirements.txt` 相同的 Flask 3.1.3 / Python 3.11 直接启动 `wsgi.py` 做了真实 HTTP 验证：
   `/api/health` 200、`/` 含标记与 p 值、`/static/style.css` 200；
   multipart 上传 `samples/demo_import.csv` → 17 有效行入库、1 行 150 被逐行退回；

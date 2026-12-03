@@ -6,7 +6,9 @@ import random
 
 import pytest
 
-from app.stats import count_nonpositive_subsets, exact_upper_tail
+from app.stats import (
+    TailAccumulator, count_nonpositive_subsets, exact_upper_tail,
+)
 
 
 def brute_sign_tail(deltas):
@@ -81,3 +83,77 @@ def test_p_is_exact_fraction_and_alpha_comparison():
     assert res.significant_at(0.05) is True
     # Boundary style check at a deliberately loose alpha.
     assert res.significant_at(0.0009) is False
+
+
+# ---------------------------------------------------------------------------
+# Incremental accumulator: single-unit replacements stay exact
+# ---------------------------------------------------------------------------
+
+def _assert_same(acc, values):
+    res = acc.result()
+    ref = exact_upper_tail(values)
+    assert (res.observed, res.tail_count, res.total_count) == (
+        ref.observed, ref.tail_count, ref.total_count), values
+    assert res.p == ref.p
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_incremental_replace_matches_full(seed):
+    rng = random.Random(seed + 500)
+    values = [rng.randint(-6, 6) for _ in range(rng.randint(1, 9))]
+    acc = TailAccumulator.from_values(values)
+    _assert_same(acc, values)
+    current = list(values)
+    for _ in range(8):
+        old = rng.choice(current)
+        new = rng.randint(-6, 6)
+        current[current.index(old)] = new
+        acc.replace(old, new)
+        _assert_same(acc, current)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_incremental_add_remove_matches_full(seed):
+    rng = random.Random(seed + 900)
+    values = [rng.randint(-6, 6) for _ in range(rng.randint(0, 6))]
+    acc = TailAccumulator.from_values(values)
+    current = list(values)
+    _assert_same(acc, current)
+    for _ in range(8):
+        if rng.random() < 0.5 or not current:
+            v = rng.randint(-6, 6)
+            acc.add(v)
+            current.append(v)
+        else:
+            v = rng.choice(current)
+            acc.remove(v)
+            current.remove(v)
+        _assert_same(acc, current)
+
+
+def test_zero_unit_replacement_keeps_unit_count():
+    # 3 units: replacing 0 -> 2 -> 0 must not shrink the 2**3 denominator.
+    acc = TailAccumulator.from_values([-1, 0, 1])
+    acc.replace(0, 2)
+    res = acc.result()
+    assert res.n_units == 3
+    assert res.total_count == 8
+    ref = exact_upper_tail([-1, 2, 1])
+    assert (res.tail_count, res.total_count, res.observed) == (
+        ref.tail_count, ref.total_count, ref.observed)
+    acc.replace(2, 0)
+    _assert_same(acc, [-1, 0, 1])
+
+
+def test_incremental_op_count_is_span_bounded():
+    values = [1] * 10 + [-1] * 10
+    acc = TailAccumulator.from_values(values)
+    acc.replace(1, 50)
+    assert acc.last_ops <= 2 * acc.span + 2
+    # A replacement inside a large multiset still costs O(span), not O(n^2).
+    big = [1] * 300 + [-2] * 300
+    acc = TailAccumulator.from_values(big)
+    before_ops = acc.total_ops
+    acc.replace(1, -3)
+    assert acc.last_ops <= 2 * acc.span + 2
+    assert acc.total_ops - before_ops == acc.last_ops
