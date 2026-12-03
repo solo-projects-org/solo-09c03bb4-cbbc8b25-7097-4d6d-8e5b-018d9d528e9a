@@ -1,0 +1,184 @@
+{% extends "base.html" %}
+{% block title %}导入 / 补报 / 更正{% endblock %}
+{% block content %}
+
+<section class="page-head">
+  <div>
+    <h1>导入、补报与更正</h1>
+    <p class="muted">所有写入均保存到 SQLite；补报或更正成功后，整对交换与逐日交换两种 p 值会用<strong>同一批有效记录</strong>立即重算。</p>
+  </div>
+  <a class="btn btn-ghost" href="{{ url_for('main.index') }}">← 返回复核结论</a>
+</section>
+
+<div class="import-grid">
+
+  <!-- ===================== 手工补报 / 更正 ===================== -->
+  <section class="card" id="manual">
+    <div class="section-head">
+      <h2>{{ '更正报数 #' ~ edit.id if edit else '手工补报 / 更正' }}</h2>
+      {% if edit %}<span class="badge badge-warn">正在更正既有记录</span>{% endif %}
+    </div>
+
+    {% if form_errors %}
+    <div class="alert alert-error" role="alert">
+      <strong>无效补报，已退回：</strong>{{ form_errors.message }}
+      <div class="small muted">原记录与既有复核判定均未改动。请修正后重新提交。</div>
+    </div>
+    {% endif %}
+
+    <form method="post" action="{{ url_for('main.report_upsert') }}" class="report-form" novalidate>
+      <div class="form-row">
+        <label for="pair_code">产线对 <span class="req">*</span></label>
+        <input type="text" id="pair_code" name="pair_code" list="pair-list" required
+               value="{{ form_data.pair_code if form_data else (edit.pair_code if edit else '') }}"
+               placeholder="如 P01" {{ 'readonly' if edit else '' }}>
+        <datalist id="pair-list">
+          {% for p in pairs %}<option value="{{ p.code }}">{{ p.line_a or '' }} / {{ p.line_b or '' }}</option>{% endfor %}
+        </datalist>
+      </div>
+
+      <div class="form-row">
+        <label for="report_date">日期 <span class="req">*</span></label>
+        <input type="date" id="report_date" name="report_date" required
+               value="{{ form_data.report_date if form_data else (edit.report_date if edit else '') }}"
+               {{ 'readonly' if edit else '' }}>
+      </div>
+
+      <div class="form-row">
+        <label>试验 / 对照侧 <span class="req">*</span></label>
+        <div class="radio-row">
+          {% set current_side = form_data.side if form_data else (edit.side if edit else '') %}
+          <label class="radio-card {{ 'checked' if current_side == 'test' else '' }}">
+            <input type="radio" name="side" value="test" {{ 'checked' if current_side == 'test' else '' }}>
+            <span>试验侧（换参数线）</span>
+          </label>
+          <label class="radio-card {{ 'checked' if current_side == 'control' else '' }}">
+            <input type="radio" name="side" value="control" {{ 'checked' if current_side == 'control' else '' }}>
+            <span>对照侧（原参数线）</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <label for="broken">破袋件数（每线每天抽检 100 件） <span class="req">*</span></label>
+        <input type="number" id="broken" name="broken" required min="0" max="100" step="1"
+               inputmode="numeric"
+               value="{{ form_data.broken if form_data else (edit.broken if edit else '') }}"
+               placeholder="0–100 的整数">
+        <div class="field-hint">必须是 0 到 100 的整数；小数、负数、超过 100 或非数字都会被退回。</div>
+      </div>
+
+      <div class="form-row">
+        <label for="note">备注（可选）</label>
+        <input type="text" id="note" name="note" maxlength="200"
+               value="{{ form_data.note if form_data else (edit.note if edit and edit.note else '') }}"
+               placeholder="如：夜班复核补录">
+      </div>
+
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">{{ '提交更正并重算' if edit else '提交补报并重算' }}</button>
+        {% if edit %}<a class="btn btn-ghost" href="{{ url_for('main.import_page') }}">取消更正</a>{% endif %}
+      </div>
+    </form>
+  </section>
+
+  <!-- ===================== CSV 导入 ===================== -->
+  <section class="card" id="csv">
+    <div class="section-head">
+      <h2>CSV 批量导入</h2>
+      <a class="btn btn-small btn-ghost" href="{{ url_for('main.template_csv') }}">下载 CSV 模板</a>
+    </div>
+
+    <p class="muted small">
+      必需四列，表头支持中英文别名：<code>产线对</code>（pair）、<code>日期</code>（date，YYYY-MM-DD）、
+      <code>试验或对照侧</code>（side：试验/对照 或 test/control）、<code>破袋件数</code>（broken，0–100 整数）。
+      同一“产线对 + 日期 + 侧”重复导入按更正处理；无效行跳过并逐行回报，不影响有效行与原判定。
+    </p>
+
+    <form method="post" action="{{ url_for('main.csv_import') }}" enctype="multipart/form-data" class="csv-form">
+      <div class="form-row">
+        <label for="csv_file">选择 CSV 文件（UTF-8 / GBK 均可）</label>
+        <input type="file" id="csv_file" name="csv_file" accept=".csv,text/csv">
+      </div>
+      <div class="form-row">
+        <label for="csv_text">或直接粘贴 CSV 文本</label>
+        <textarea id="csv_text" name="csv_text" rows="7" placeholder="产线对,日期,试验或对照侧,破袋件数&#10;P01,2026-12-01,试验,6&#10;P01,2026-12-01,对照,8"></textarea>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">导入并重新计算</button>
+      </div>
+    </form>
+
+    {% if format_error %}
+    <div class="alert alert-error" role="alert"><strong>CSV 格式错误：</strong>{{ format_error }}</div>
+    {% endif %}
+
+    {% if import_result %}
+      {% if import_result.ok %}
+      <div class="import-summary">
+        <h3>导入结果</h3>
+        <ul class="result-chips">
+          <li>有效行 <b>{{ import_result.valid_rows }}</b></li>
+          <li>新增 <b class="ok-text">{{ import_result.inserted }}</b></li>
+          <li>更正 <b class="warn-text">{{ import_result.updated }}</b></li>
+          <li>无变化 <b>{{ import_result.unchanged }}</b></li>
+          <li>退回无效行 <b class="{{ 'err-text' if import_result.skipped else '' }}">{{ import_result.skipped }}</b></li>
+        </ul>
+        {% if import_result.errors %}
+        <div class="table-wrap">
+          <table class="data-table compact error-table">
+            <thead><tr><th>CSV 行号</th><th>字段</th><th>退回原因</th><th>原始值</th></tr></thead>
+            <tbody>
+              {% for e in import_result.errors %}
+              <tr>
+                <td class="num">{{ e.row }}</td>
+                <td>{{ e.field }}</td>
+                <td>{{ e.message }}</td>
+                <td class="mono small">{{ e.raw|tojson }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
+    {% endif %}
+  </section>
+</div>
+
+<!-- ===================== 数据管理 / API ===================== -->
+<section class="card">
+  <div class="section-head">
+    <h2>数据管理与接口</h2>
+  </div>
+  <div class="admin-grid">
+    <div>
+      <h3 class="subhead">演示数据</h3>
+      <p class="muted small">当前 Docker / 首次启动会自动载入 10 对 × 30 天样例（含 1 个刻意构造的“逐日显著、整对不显著”试报标记场景，以及若干单侧报数）。</p>
+      <div class="form-actions">
+        <form method="post" action="{{ url_for('main.admin_reseed') }}"
+              onsubmit="return confirm('将清空全部数据并重新载入样例，确定？');">
+          <button class="btn btn-ghost" type="submit">重置并重新载入样例</button>
+        </form>
+        <form method="post" action="{{ url_for('main.admin_clear') }}"
+              onsubmit="return confirm('将删除全部产线对与报数（不可恢复），确定？');">
+          <button class="btn btn-danger" type="submit">清空全部数据</button>
+        </form>
+      </div>
+    </div>
+    <div>
+      <h3 class="subhead">JSON 接口（可用于自动化补报 / 复核）</h3>
+      <pre class="code-block">GET  /api/analysis          两种 p 值与试报标记
+GET  /api/reports?pair=P01  报数列表
+POST /api/reports           {"pair_code":"P01","report_date":"2026-12-01",
+                             "side":"test","broken":6}
+POST /api/import            {"csv_text":"产线对,日期,..."}
+DELETE /api/reports/&lt;id&gt;
+POST /api/admin/reset       清空；POST /api/admin/seed 重栽样例</pre>
+      <p class="muted small">无效报数经 API 提交返回 <code>400</code> 与字段错误，且不写入数据库。</p>
+    </div>
+  </div>
+</section>
+
+{% endblock %}

@@ -1,0 +1,251 @@
+{% extends "base.html" %}
+{% block title %}复核结论{% endblock %}
+{% block content %}
+
+<section class="page-head">
+  <div>
+    <h1>破袋试验复核结论</h1>
+    <p class="muted">统计量：<strong>对照侧破袋总数 − 试验侧破袋总数（D）</strong>；两种交换算法使用同一批完整配对日记录。</p>
+  </div>
+  <a class="btn btn-primary" href="{{ url_for('main.import_page') }}">＋ 导入 / 补报 / 更正</a>
+</section>
+
+{% if not a.reviewable %}
+  <section class="card empty-state" id="cannot-review">
+    <div class="empty-icon" aria-hidden="true">⚠</div>
+    <h2>无法复核</h2>
+    <p>{{ a.message }}</p>
+    <p class="muted">当前库内共有 {{ a.report_rows }} 条报数、{{ a.slot_count }} 个“产线对 + 日期”报数槽位，
+       但没有任何一个槽位的试验侧与对照侧同时报数。请先在
+       <a href="{{ url_for('main.import_page') }}">导入 / 补报页</a>
+       补齐同对同日两侧数据。</p>
+    <div class="empty-actions">
+      <a class="btn btn-primary" href="{{ url_for('main.import_page') }}">去导入报数</a>
+      <form method="post" action="{{ url_for('main.admin_reseed') }}"
+            onsubmit="return confirm('将清空当前数据并重新载入样例，确定？');" style="display:inline">
+        <button class="btn btn-ghost" type="submit">载入样例数据演示</button>
+      </form>
+    </div>
+  </section>
+{% else %}
+
+  {% if a.trial_flag %}
+  <section class="flag-banner" id="trial-flag" role="alert">
+    <div class="flag-title">
+      <span class="flag-badge">试报标记</span>
+      <strong>逐日算法 p ≤ 0.05，而整对算法 p &gt; 0.05 —— 该试报需退回重点复核</strong>
+    </div>
+    <p>
+      逐日独立交换口径 <b>p = {{ a.daily_swap.p_decimal }}</b>（≤ 0.05，显著）；
+      整对交换口径 <b>p = {{ a.pair_swap.p_decimal }}</b>（&gt; 0.05，不显著）。
+      实际随机化单位是“产线对”（每对只随机选一条线换参数），按天独立交换会把同一对的 30 天
+      当作彼此独立的交换单位，存在伪重复风险。此试报在整对口径下不成立，<b>不得仅凭逐日口径判定换参有效</b>。
+    </p>
+  </section>
+  {% else %}
+  <section class="status-line status-{{ a.status }}">
+    {% if a.status == 'both_significant' %}
+      <span class="status-dot ok"></span> 两种交换口径在 α=0.05 下均显著（整对 p={{ a.pair_swap.p_decimal }}，逐日 p={{ a.daily_swap.p_decimal }}）。
+    {% elif a.status == 'pair_only_significant' %}
+      <span class="status-dot warn"></span> 整对口径显著（p={{ a.pair_swap.p_decimal }}），逐日口径不显著（p={{ a.daily_swap.p_decimal }}），请核对逐日数据。
+    {% else %}
+      <span class="status-dot mute"></span> 两种交换口径在 α=0.05 下均未达显著（整对 p={{ a.pair_swap.p_decimal }}，逐日 p={{ a.daily_swap.p_decimal }}）。
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <section class="kpi-grid" aria-label="有效记录概览">
+    <div class="kpi">
+      <div class="kpi-label">完整配对日</div>
+      <div class="kpi-value">{{ a.complete_days }}</div>
+      <div class="kpi-sub">同对同日两侧均报数</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">纳入产线对</div>
+      <div class="kpi-value">{{ a.pair_count }}<span class="kpi-unit">/ {{ a.all_pair_count }} 对</span></div>
+      <div class="kpi-sub">库内共 {{ a.all_pair_count }} 个产线对</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">对照侧破袋合计 C</div>
+      <div class="kpi-value">{{ a.control_total }}</div>
+      <div class="kpi-sub">每件抽检 100 件/线/天</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">试验侧破袋合计 T</div>
+      <div class="kpi-value">{{ a.test_total }}</div>
+      <div class="kpi-sub">换参数产线</div>
+    </div>
+    <div class="kpi kpi-diff">
+      <div class="kpi-label">统计量 D = C − T</div>
+      <div class="kpi-value diff-{{ 'pos' if a.observed_diff > 0 else ('neg' if a.observed_diff < 0 else 'zero') }}">
+        {{ '%+d'|format(a.observed_diff) }}
+      </div>
+      <div class="kpi-sub">正值表示对照破袋更多（换参方向有利）</div>
+    </div>
+  </section>
+
+  <section class="p-grid">
+    {% for res, card_id, title, desc in [
+        (a.pair_swap, 'pair-p', '① 整对交换（配对随机化口径）',
+         '每对的试验/对照指派作为一个整体交换，共 2^P 种指派；与“每对随机选一条线换参数”的实际随机化一致。'),
+        (a.daily_swap, 'day-p', '② 对内每天独立交换（逐日口径）',
+         '每个完整配对日独立交换当日两侧，共 2^N 种指派（N=完整配对日数）。')
+    ] %}
+    <article class="card p-card" id="{{ card_id }}">
+      <header class="p-card-head">
+        <h2>{{ title }}</h2>
+        {% if res.significant %}
+          <span class="badge badge-sig">p ≤ 0.05 显著</span>
+        {% else %}
+          <span class="badge badge-ns">p &gt; 0.05 不显著</span>
+        {% endif %}
+      </header>
+      <div class="p-value">{{ res.p_decimal }}</div>
+      <div class="p-exact">
+        精确 p = {{ res.p_exact }}
+        <span class="muted">（尾部 {{ res.tail_count }} / 全部 {{ res.total_count }} 种交换）</span>
+      </div>
+      <p class="p-desc">{{ desc }}</p>
+      <dl class="p-meta">
+        <div><dt>交换单位数</dt><dd>{{ res.units }} 个{{ '产线对' if res.method == 'whole_pair' else '配对日' }}
+          {% if res.nonzero_units != res.units %}（其中 {{ res.nonzero_units }} 个差值非零，零差单位不影响 p）{% endif %}
+        </dd></div>
+        <div><dt>单侧尾部</dt><dd>{{ res.tail_rule }}</dd></div>
+        <div><dt>计算方式</dt><dd>整数子集和动态规划计数，未枚举 {{ res.total_count }} 种组合</dd></div>
+      </dl>
+    </article>
+    {% endfor %}
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>各产线对贡献（仅完整配对日）</h2>
+      <span class="muted">dₚ = 该对对照合计 − 试验合计；整对交换以 dₚ 为单位</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>产线对</th><th>产线 A</th><th>产线 B</th>
+            <th class="num">完整天数</th>
+            <th class="num">对照 C</th><th class="num">试验 T</th>
+            <th class="num">dₚ = C−T</th><th>方向</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in a.pairs %}
+          <tr>
+            <td class="mono strong">{{ p.pair_code }}</td>
+            <td>{{ p.line_a or '—' }}</td>
+            <td>{{ p.line_b or '—' }}</td>
+            <td class="num">{{ p.complete_days }}</td>
+            <td class="num">{{ p.control_total }}</td>
+            <td class="num">{{ p.test_total }}</td>
+            <td class="num strong diff-{{ 'pos' if p.diff > 0 else ('neg' if p.diff < 0 else 'zero') }}">{{ '%+d'|format(p.diff) }}</td>
+            <td>
+              {% if p.diff > 0 %}<span class="tag tag-pos">试验侧破袋更少</span>
+              {% elif p.diff < 0 %}<span class="tag tag-neg">试验侧破袋更多</span>
+              {% else %}<span class="tag tag-zero">无差异</span>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+        <tfoot>
+          <tr class="sum-row">
+            <td colspan="3">合计（D）</td>
+            <td class="num">{{ a.complete_days }}</td>
+            <td class="num">{{ a.control_total }}</td>
+            <td class="num">{{ a.test_total }}</td>
+            <td class="num">{{ '%+d'|format(a.observed_diff) }}</td>
+            <td></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </section>
+
+  {% if a.incomplete_count %}
+  <section class="card">
+    <div class="section-head">
+      <h2>未纳入的单侧报数（{{ a.incomplete_count }} 个槽位）</h2>
+      <span class="muted">同对同日缺少另一侧，按规则不参与任何 p 值计算</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table compact">
+        <thead><tr><th>产线对</th><th>日期</th><th>已报侧</th><th class="num">破袋件数</th><th>缺失侧</th></tr></thead>
+        <tbody>
+          {% for inc in a.incomplete %}
+          <tr>
+            <td class="mono">{{ inc.pair_code }}</td>
+            <td class="mono">{{ inc.report_date }}</td>
+            <td>{{ inc.present_side | side_label }}</td>
+            <td class="num">{{ inc.present_broken }}</td>
+            <td><span class="badge badge-warn">缺{{ inc.missing_side | side_label }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+{% endif %}
+
+<section class="card" id="records">
+  <div class="section-head">
+    <h2>报数记录（{{ reports|length }} 条{% if pair_filter %} · 筛选 {{ pair_filter }}{% endif %}）</h2>
+    <form class="filter-form" method="get" action="{{ url_for('main.index') }}#records">
+      <label for="pair-filter">按产线对筛选</label>
+      <select id="pair-filter" name="pair" onchange="this.form.submit()">
+        <option value="">全部产线对</option>
+        {% for p in pairs %}
+          <option value="{{ p.code }}" {{ 'selected' if pair_filter == p.code else '' }}>{{ p.code }}{{ '（' ~ p.line_a ~ ' / ' ~ p.line_b ~ '）' if p.line_a else '' }}</option>
+        {% endfor %}
+      </select>
+      <noscript><button class="btn btn-small" type="submit">筛选</button></noscript>
+      {% if pair_filter %}<a class="btn btn-small btn-ghost" href="{{ url_for('main.index') }}#records">清除</a>{% endif %}
+    </form>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table records-table">
+      <thead>
+        <tr>
+          <th class="num">#</th><th>产线对</th><th>日期</th><th>侧别</th>
+          <th class="num">破袋件数</th><th>来源</th><th>复核纳入</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in reports %}
+        {% set included = a.reviewable and [r.pair_code, r.report_date] in a.complete_keys %}
+        <tr class="{{ 'row-excluded' if not included else '' }}">
+          <td class="num muted">{{ r.id }}</td>
+          <td class="mono strong">{{ r.pair_code }}</td>
+          <td class="mono">{{ r.report_date }}</td>
+          <td>
+            <span class="side-pill side-{{ r.side }}">{{ r.side | side_label }}</span>
+          </td>
+          <td class="num strong">{{ r.broken }}</td>
+          <td class="muted">{{ {'seed':'样例','csv':'CSV 导入','manual':'手工补报','api':'API'}.get(r.source, r.source) }}</td>
+          <td>
+            {% if included %}<span class="tag tag-in">已纳入</span>
+            {% else %}<span class="tag tag-out">未纳入·单侧</span>{% endif %}
+          </td>
+          <td class="row-actions">
+            <a class="btn btn-small btn-ghost" href="{{ url_for('main.import_page', edit=r.id) }}">更正</a>
+            <form method="post" action="{{ url_for('main.report_delete', report_id=r.id) }}"
+                  onsubmit="return confirm('确认删除记录 #{{ r.id }}（{{ r.pair_code }} {{ r.report_date }} {{ r.side | side_label }} {{ r.broken }} 件）？删除后两种 p 值将用剩余有效记录重算。');"
+                  style="display:inline">
+              <button class="btn btn-small btn-danger" type="submit">删除</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="empty-row">暂无报数记录，请先 <a href="{{ url_for('main.import_page') }}">导入 CSV 或手工补报</a>。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">提示：更正请点“更正”后修改破袋件数；报数仅接受 0–100 的整数，无效补报会被退回且不改变原记录与判定。</p>
+</section>
+
+{% endblock %}

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}破袋试验复核{% endblock %} · 分拣中心</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="{{ url_for('main.index') }}">
+      <span class="brand-mark" aria-hidden="true">袋</span>
+      <span class="brand-text">
+        破袋试验复核台
+        <small>产线两两配对 · 配对随机化精确置换检验</small>
+      </span>
+    </a>
+    <nav class="nav" aria-label="主导航">
+      <a href="{{ url_for('main.index') }}" class="{{ 'active' if active_nav == 'index' else '' }}">复核结论</a>
+      <a href="{{ url_for('main.import_page') }}" class="{{ 'active' if active_nav == 'import' else '' }}">导入 / 补报 / 更正</a>
+      <a href="{{ url_for('main.api_analysis') }}" target="_blank" rel="noopener">分析 API</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container main">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes" role="status">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}">
+            <span class="flash-dot" aria-hidden="true"></span>{{ message }}
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <div class="container">
+    <span>Flask + SQLite · 仅纳入同对同日两侧均报数的完整配对日 · 精确 p 值由整数子集和动态规划计算（支持 40 对 × 30 天，不穷举交换组合）</span>
+  </div>
+</footer>
+</body>
+</html>
